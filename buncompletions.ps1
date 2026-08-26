@@ -5,6 +5,7 @@ Bun PowerShell Tab Completion
 .DESCRIPTION
 Provides tab completion for the Bun JavaScript runtime and package manager.
 Uses bun's native completion support and falls back to static completion data.
+Also defines a global 'br' shortcut for 'bun run' with full tab completion.
 
 .USAGE
 . D:\repos\buncompletions\buncompletions.ps1
@@ -71,8 +72,12 @@ function Get-PackageScripts {
     return $scripts
 }
 
+function global:br {
+    bun run @args
+}
+
 function global:Register-BunCompletions {
-    Register-ArgumentCompleter -CommandName 'bun' -ScriptBlock {
+    $completer = {
         param(
             $WordToComplete,
             $CommandAst,
@@ -80,7 +85,8 @@ function global:Register-BunCompletions {
         )
 
         # Get the current command line
-        $Command = $CommandAst.CommandElements | ForEach-Object { $_.Value } | Where-Object { $_ }
+        # Use extent text instead of value so bare tokens like '--' are kept
+        $Command = $CommandAst.CommandElements | ForEach-Object { $_.Extent.Text } | Where-Object { $_ }
         $CommandLine = $Command -join ' '
 
         # Truncate to cursor position
@@ -96,7 +102,9 @@ function global:Register-BunCompletions {
 
         __bun_debug "Words count: $WordCount Words: $($Words -join ',')"
 
-        # Determine context
+        # Determine context ('br' is an alias for 'bun run')
+        $Head = $Words[0]
+        $IsBrShortcut = ($Head -eq 'br')
         $SubCommand = ''
         $IsOption = $WordToComplete.StartsWith('-')
 
@@ -105,22 +113,36 @@ function global:Register-BunCompletions {
             return
         }
         elseif ($WordCount -eq 1) {
-            # Just "bun" - show subcommands
             if (-not $IsOption) {
-                $completions = Get-BunSubCommands | Where-Object { $_ -like "$WordToComplete*" }
-                foreach ($c in $completions) {
-                    [System.Management.Automation.CompletionResult]::new(
-                        ($c | __bun_escapeStringWithSpecialChars) + ' ',
-                        $c,
-                        'ParameterValue',
-                        "Bun subcommand"
-                    )
+                if ($IsBrShortcut) {
+                    # Just "br" - behave like "bun run": complete package.json scripts
+                    $completions = Get-PackageScripts -WorkingDir $PWD.Path | Where-Object { $_ -like "$WordToComplete*" }
+                    foreach ($c in $completions) {
+                        [System.Management.Automation.CompletionResult]::new(
+                            ($c | __bun_escapeStringWithSpecialChars) + ' ',
+                            $c,
+                            'ParameterValue',
+                            "package.json script"
+                        )
+                    }
+                }
+                else {
+                    # Just "bun" - show subcommands
+                    $completions = Get-BunSubCommands | Where-Object { $_ -like "$WordToComplete*" }
+                    foreach ($c in $completions) {
+                        [System.Management.Automation.CompletionResult]::new(
+                            ($c | __bun_escapeStringWithSpecialChars) + ' ',
+                            $c,
+                            'ParameterValue',
+                            "Bun subcommand"
+                        )
+                    }
                 }
             }
             return
         }
         else {
-            $SubCommand = $Words[1]
+            $SubCommand = if ($IsBrShortcut) { 'run' } else { $Words[1] }
         }
 
         # Get working directory for script completion
@@ -219,6 +241,8 @@ function global:Register-BunCompletions {
             }
         }
     }
+
+    Register-ArgumentCompleter -CommandName 'bun', 'br' -ScriptBlock $completer
 
     Write-Host "Bun completions registered." -ForegroundColor Green
 }
