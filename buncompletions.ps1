@@ -344,6 +344,11 @@ function global:Register-BunCompletions {
         # Escape user input so '[', '*', '?' etc. are matched literally by -like.
         $MatchPattern = [System.Management.Automation.WildcardPattern]::Escape([string]$WordToComplete) + '*'
 
+        # True when the token under the cursor IS the subcommand name (e.g. `bun ch<Tab>`).
+        # A trailing space makes the command line shorter than the cursor position, which
+        # means we are already completing an argument of that subcommand (`bun check <Tab>`).
+        $IsSubCommandToken = ($WordCount -eq 2 -and -not $IsOption -and $CommandLine.Length -ge $CursorPosition)
+
         if ($WordCount -eq 0) {
             # Nothing typed yet
             return
@@ -398,68 +403,73 @@ function global:Register-BunCompletions {
             $Tooltip = $script:BunCompletionData.OptionToolTips[$SubCommand]
         }
 
-        switch ($SubCommand) {
-            'run' {
-                if ($IsOption) {
-                    $completions = Get-BunOptionsFor -Name 'run' -WordToComplete $WordToComplete
-                } else {
-                    $completions = Get-PackageScripts -WorkingDir $cwd | Where-Object { $_ -like $MatchPattern }
-                    $Tooltip = "package.json script"
+        if ($IsSubCommandToken) {
+            # Never re-suggest the subcommand that is already typed (e.g. `bun run`).
+            $completions = @(Get-BunSubCommands | Where-Object {
+                $_ -like $MatchPattern -and $_ -ne $WordToComplete
+            })
+            $Tooltip = "Bun subcommand"
+        }
+        else {
+            switch ($SubCommand) {
+                'run' {
+                    if ($IsOption) {
+                        $completions = Get-BunOptionsFor -Name 'run' -WordToComplete $WordToComplete
+                    } else {
+                        $completions = Get-PackageScripts -WorkingDir $cwd | Where-Object { $_ -like $MatchPattern }
+                        $Tooltip = "package.json script"
+                    }
                 }
-            }
-            'create' {
-                if ($IsOption) {
-                    $completions = Get-BunOptionsFor -Name 'create' -WordToComplete $WordToComplete
-                } else {
-                    $completions = $script:BunCompletionData.Templates | Where-Object { $_ -like $MatchPattern }
-                    $Tooltip = "project template"
+                'create' {
+                    if ($IsOption) {
+                        $completions = Get-BunOptionsFor -Name 'create' -WordToComplete $WordToComplete
+                    } else {
+                        $completions = $script:BunCompletionData.Templates | Where-Object { $_ -like $MatchPattern }
+                        $Tooltip = "project template"
+                    }
                 }
-            }
-            'pm' {
-                # Words: <bun|br> <pm> <nested command...>
-                $pmWords = @($Words | Select-Object -Skip 2)
-                $pmNested = $script:BunCompletionData.PmNested
-                $nestedKey = if ($pmWords.Count -ge 1 -and $pmNested.ContainsKey($pmWords[0])) { $pmWords[0] } else { $null }
+                'pm' {
+                    # Words: <bun|br> <pm> <nested command...>
+                    $pmWords = @($Words | Select-Object -Skip 2)
+                    $pmNested = $script:BunCompletionData.PmNested
+                    $nestedKey = if ($pmWords.Count -ge 1 -and $pmNested.ContainsKey($pmWords[0])) { $pmWords[0] } else { $null }
 
-                if ($IsOption) {
-                    $nestedFlags = if ($nestedKey) {
-                        @($pmNested[$nestedKey] | Where-Object { $_.StartsWith('-') })
-                    } else { @() }
-                    if ($nestedFlags.Count -gt 0) {
-                        $completions = @($nestedFlags) | Where-Object { $_ -like $MatchPattern }
-                        $Tooltip = "bun pm $nestedKey option"
+                    if ($IsOption) {
+                        $nestedFlags = if ($nestedKey) {
+                            @($pmNested[$nestedKey] | Where-Object { $_.StartsWith('-') })
+                        } else { @() }
+                        if ($nestedFlags.Count -gt 0) {
+                            $completions = @($nestedFlags) | Where-Object { $_ -like $MatchPattern }
+                            $Tooltip = "bun pm $nestedKey option"
+                        }
+                        else {
+                            $completions = Get-BunOptionsFor -Name 'pm' -WordToComplete $WordToComplete
+                        }
+                    }
+                    elseif ($nestedKey) {
+                        $completions = @($pmNested[$nestedKey]) | Where-Object { $_ -like $MatchPattern }
+                        $Tooltip = "bun pm subcommand"
                     }
                     else {
-                        $completions = Get-BunOptionsFor -Name 'pm' -WordToComplete $WordToComplete
+                        $completions = $script:BunCompletionData.PmSubCommands | Where-Object { $_ -like $MatchPattern }
+                        $Tooltip = "bun pm subcommand"
                     }
                 }
-                elseif ($nestedKey) {
-                    $completions = @($pmNested[$nestedKey]) | Where-Object { $_ -like $MatchPattern }
-                    $Tooltip = "bun pm subcommand"
+                { $_ -in @('remove', 'update') } {
+                    if ($IsOption) {
+                        $completions = Get-BunOptionsFor -Name $SubCommand -WordToComplete $WordToComplete
+                    } else {
+                        $completions = Get-InstalledDependencies -WorkingDir $cwd | Where-Object { $_ -like $MatchPattern }
+                        $Tooltip = "installed dependency"
+                    }
                 }
-                else {
-                    $completions = $script:BunCompletionData.PmSubCommands | Where-Object { $_ -like $MatchPattern }
-                    $Tooltip = "bun pm subcommand"
+                default {
+                    # Once a subcommand is typed, only its flags/arguments make sense here.
+                    if ($IsOption) {
+                        $completions = Get-BunOptionsFor -Name $SubCommand -WordToComplete $WordToComplete
+                    }
                 }
-            }
-            { $_ -in @('remove', 'update') } {
-                if ($IsOption) {
-                    $completions = Get-BunOptionsFor -Name $SubCommand -WordToComplete $WordToComplete
-                } else {
-                    $completions = Get-InstalledDependencies -WorkingDir $cwd | Where-Object { $_ -like $MatchPattern }
-                    $Tooltip = "installed dependency"
                 }
-            }
-            default {
-                if ($IsOption) {
-                    $completions = Get-BunOptionsFor -Name $SubCommand -WordToComplete $WordToComplete
-                }
-                elseif ($WordCount -eq 2) {
-                    # Unknown command name after 'bun' - offer known subcommands
-                    $completions = Get-BunSubCommands | Where-Object { $_ -like $MatchPattern }
-                    $Tooltip = "Bun subcommand"
-                }
-            }
         }
 
         __bun_debug "Completions count: $($completions.Count)"
