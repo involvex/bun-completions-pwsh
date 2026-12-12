@@ -217,18 +217,117 @@ $script:BunCompletionData = @{
     }
 }
 
+# Resolved once. `br pa` must not pay for a switch or a fresh global-option array on every Tab.
+$script:__bunGlobalOptions = @($script:BunCompletionData.GlobalLongOptions + $script:BunCompletionData.GlobalShortOptions)
+$script:__bunOptionMap = @{
+    'run'      = $script:BunCompletionData.RunOptions
+    'test'     = $script:BunCompletionData.TestOptions
+    'check'    = $script:BunCompletionData.CheckOptions
+    'lint'     = $script:BunCompletionData.LintOptions
+    'fmt'      = $script:BunCompletionData.FmtOptions
+    'x'        = $script:BunCompletionData.XOptions
+    'init'     = $script:BunCompletionData.InitOptions
+    'create'   = $script:BunCompletionData.CreateOptions
+    'install'  = $script:BunCompletionData.InstallOptions
+    'add'      = $script:BunCompletionData.AddOptions
+    'remove'   = $script:BunCompletionData.RemoveOptions
+    'update'   = $script:BunCompletionData.UpdateOptions
+    'audit'    = $script:BunCompletionData.AuditOptions
+    'dedupe'   = $script:BunCompletionData.DedupeOptions
+    'prune'    = $script:BunCompletionData.PruneOptions
+    'outdated' = $script:BunCompletionData.OutdatedOptions
+    'link'     = $script:BunCompletionData.InstallOptions
+    'unlink'   = $script:BunCompletionData.InstallOptions
+    'publish'  = $script:BunCompletionData.PublishOptions
+    'patch'    = $script:BunCompletionData.PatchOptions
+    'info'     = $script:BunCompletionData.InfoOptions
+    'why'      = $script:BunCompletionData.WhyOptions
+    'build'    = $script:BunCompletionData.BuildOptions
+    'compile'  = $script:BunCompletionData.CompileOptions
+    'pm'       = $script:__bunGlobalOptions
+}
+foreach ($__bunOptKey in @($script:__bunOptionMap.Keys)) {
+    $__bunSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $__bunUnique = [System.Collections.Generic.List[string]]::new()
+    foreach ($__bunOpt in $script:__bunOptionMap[$__bunOptKey]) {
+        if ($__bunSeen.Add($__bunOpt)) { $__bunUnique.Add($__bunOpt) }
+    }
+    $script:__bunOptionMap[$__bunOptKey] = $__bunUnique.ToArray()
+}
+$script:__bunGlobalOptions = $script:__bunOptionMap['pm']
+Remove-Variable __bunOptKey, __bunSeen, __bunUnique, __bunOpt -ErrorAction SilentlyContinue
+
+$script:__bunPkgCache = @{}
+$script:__bunUseJsonDocument = [bool]('System.Text.Json.JsonDocument' -as [type])
+$script:__bunDepGroups = [string[]]@(
+    'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'
+)
+
+$script:__bunCanReadKeyHandler = [bool](Get-Command Get-PSReadLineKeyHandler -ErrorAction SilentlyContinue)
+$script:__bunEscapeRegex = [regex]::new(
+    '\s|#|@|\$|;|,|''|\{|\}|\(|\)|"|`|\||<|>|&',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled
+)
+$script:__bunSpecialChars = [char[]]@(
+    ' ', "`t", "`n", "`r", '#', '@', '$', ';', ',', "'", '{', '}', '(', ')', '"', '`', '|', '<', '>', '&'
+)
+
 function __bun_debug {
     if ($env:BUN_COMP_DEBUG) {
-        "$args" | Out-File -Append -FilePath "$env:TMP\bun_comp_debug.log"
+        [System.IO.File]::AppendAllText("$env:TMP\bun_comp_debug.log", "$args`r`n")
     }
 }
 
-filter __bun_escapeStringWithSpecialChars {
-    $_ -replace '\s|#|@|\$|;|,|''|\{|\}|\(|\)|"|`|\||<|>|&','`$&'
+function __bun_escapeCompletion {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value) -or $Value.IndexOfAny($script:__bunSpecialChars) -lt 0) {
+        return $Value
+    }
+    # '`$&' is a literal backtick plus the matched character, same as the -replace form.
+    return $script:__bunEscapeRegex.Replace($Value, '`$&')
 }
 
-function Get-BunSubCommands {
-    return $script:BunCompletionData.SubCommands
+function __bun_collect {
+    param($Items, [string]$Prefix, [string]$Except)
+    $list = [System.Collections.Generic.List[string]]::new()
+    if ($Items) {
+        $checkPrefix = -not [string]::IsNullOrEmpty($Prefix)
+        $checkExcept = -not [string]::IsNullOrEmpty($Except)
+        foreach ($item in $Items) {
+            if ($checkExcept -and $item -eq $Except) { continue }
+            if ($checkPrefix -and -not $item.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $list.Add($item)
+        }
+    }
+    Write-Output -NoEnumerate $list
+}
+
+function __bun_emitResults {
+    param($Items, [string]$Tooltip, [bool]$ForceSpace)
+    if ($null -eq $Items -or $Items.Count -eq 0) { return }
+
+    $suffix = ''
+    if ($ForceSpace) {
+        $suffix = ' '
+    }
+    elseif ($script:__bunCanReadKeyHandler) {
+        try {
+            $mode = @(Get-PSReadLineKeyHandler -Chord 'Tab' -ErrorAction Stop)[0].Function
+            if ($mode -eq 'Complete' -or $mode -eq 'MenuComplete') { $suffix = ' ' }
+        }
+        catch { }
+    }
+
+    foreach ($comp in $Items) {
+        $insert = __bun_escapeCompletion $comp
+        if ($suffix) { $insert += $suffix }
+        [System.Management.Automation.CompletionResult]::new(
+            $insert,
+            $comp,
+            'ParameterValue',
+            $Tooltip
+        )
+    }
 }
 
 function Resolve-BunSubCommand {
@@ -241,70 +340,112 @@ function Resolve-BunSubCommand {
 function Get-BunOptionsFor {
     param([string]$Name, [string]$WordToComplete = '')
 
-    $data = $script:BunCompletionData
     $name = Resolve-BunSubCommand -Name $Name
-    $options = switch ($name) {
-        'run'       { $data.RunOptions }
-        'test'      { $data.TestOptions }
-        'check'     { $data.CheckOptions }
-        'lint'      { $data.LintOptions }
-        'fmt'       { $data.FmtOptions }
-        'x'         { $data.XOptions }
-        'init'      { $data.InitOptions }
-        'create'    { $data.CreateOptions }
-        'install'   { $data.InstallOptions }
-        'add'       { $data.AddOptions }
-        'remove'    { $data.RemoveOptions }
-        'update'    { $data.UpdateOptions }
-        'audit'     { $data.AuditOptions }
-        'dedupe'    { $data.DedupeOptions }
-        'prune'     { $data.PruneOptions }
-        'outdated'  { $data.OutdatedOptions }
-        'link'      { $data.InstallOptions }
-        'unlink'    { $data.InstallOptions }
-        'publish'   { $data.PublishOptions }
-        'patch'     { $data.PatchOptions }
-        'info'      { $data.InfoOptions }
-        'why'       { $data.WhyOptions }
-        'build'     { $data.BuildOptions }
-        'compile'   { $data.CompileOptions }
-        'pm'        { $data.GlobalLongOptions + $data.GlobalShortOptions }
-        default     { $data.GlobalLongOptions + $data.GlobalShortOptions }
+    $options = $script:__bunOptionMap[$name]
+    if ($null -eq $options) { $options = $script:__bunGlobalOptions }
+    __bun_collect -Items $options -Prefix $WordToComplete
+}
+
+function __bun_parsePackageFile {
+    param([string]$Path)
+    $scripts = [System.Collections.Generic.List[string]]::new()
+    $deps = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $text = [System.IO.File]::ReadAllText($Path)
+
+    $depsByGroup = @{}
+    if ($script:__bunUseJsonDocument) {
+        $doc = $null
+        try {
+            $doc = [System.Text.Json.JsonDocument]::Parse($text)
+            foreach ($prop in $doc.RootElement.EnumerateObject()) {
+                if ($prop.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+                if ($prop.Name -eq 'scripts') {
+                    foreach ($scriptProp in $prop.Value.EnumerateObject()) {
+                        $scripts.Add($scriptProp.Name)
+                    }
+                }
+                elseif ($script:__bunDepGroups -contains $prop.Name) {
+                    $names = [System.Collections.Generic.List[string]]::new()
+                    foreach ($depProp in $prop.Value.EnumerateObject()) { $names.Add($depProp.Name) }
+                    $depsByGroup[$prop.Name] = $names
+                }
+            }
+        }
+        finally {
+            if ($null -ne $doc) { $doc.Dispose() }
+        }
     }
-    $pattern = [System.Management.Automation.WildcardPattern]::Escape([string]$WordToComplete) + '*'
-    return @($options) | Where-Object { $_ -like $pattern } | Select-Object -Unique
+    else {
+        $packageJson = ConvertFrom-Json -InputObject $text
+        $propNames = $packageJson.PSObject.Properties.Name
+        if ($propNames -contains 'scripts' -and $packageJson.scripts) {
+            foreach ($scriptProp in $packageJson.scripts.PSObject.Properties) {
+                $scripts.Add($scriptProp.Name)
+            }
+        }
+        foreach ($group in $script:__bunDepGroups) {
+            if ($propNames -contains $group -and $packageJson.$group) {
+                $names = [System.Collections.Generic.List[string]]::new()
+                foreach ($depProp in $packageJson.$group.PSObject.Properties) { $names.Add($depProp.Name) }
+                $depsByGroup[$group] = $names
+            }
+        }
+    }
+
+    foreach ($group in $script:__bunDepGroups) {
+        $names = $depsByGroup[$group]
+        if (-not $names) { continue }
+        foreach ($name in $names) {
+            if ($seen.Add($name)) { $deps.Add($name) }
+        }
+    }
+
+    return @{
+        Scripts      = $scripts.ToArray()
+        Dependencies = $deps.ToArray()
+    }
+}
+
+function Get-BunPackageInfo {
+    param([string]$WorkingDir)
+    if ([string]::IsNullOrWhiteSpace($WorkingDir)) { return $null }
+
+    $packageJsonPath = Join-Path $WorkingDir 'package.json'
+    $item = Get-Item -LiteralPath $packageJsonPath -ErrorAction SilentlyContinue
+    if (-not $item) { return $null }
+
+    $fullName = $item.FullName
+    $stamp = $item.LastWriteTimeUtc.Ticks
+    $cached = $script:__bunPkgCache[$fullName]
+    if ($null -ne $cached -and $cached.Stamp -eq $stamp) {
+        return $cached.Info
+    }
+
+    $info = $null
+    try {
+        $info = __bun_parsePackageFile -Path $fullName
+    }
+    catch {
+        $info = $null
+    }
+
+    $script:__bunPkgCache[$fullName] = @{ Stamp = $stamp; Info = $info }
+    return $info
 }
 
 function Get-PackageScripts {
     param([string]$WorkingDir)
-    $scripts = @()
-    $packageJsonPath = Join-Path $WorkingDir 'package.json'
-    if (Test-Path $packageJsonPath) {
-        try {
-            $packageJson = Get-Content $packageJsonPath -Raw | ConvertFrom-Json
-            if ($packageJson.PSObject.Properties.Name -contains 'scripts') {
-                $scripts = @($packageJson.scripts.PSObject.Properties | ForEach-Object { $_.Name })
-            }
-        } catch { }
-    }
-    return $scripts
+    $info = Get-BunPackageInfo -WorkingDir $WorkingDir
+    if ($null -eq $info) { return }
+    $info.Scripts
 }
 
 function Get-InstalledDependencies {
     param([string]$WorkingDir)
-    $dependencies = @()
-    $packageJsonPath = Join-Path $WorkingDir 'package.json'
-    if (Test-Path $packageJsonPath) {
-        try {
-            $packageJson = Get-Content $packageJsonPath -Raw | ConvertFrom-Json
-            foreach ($group in @('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies')) {
-                if ($packageJson.PSObject.Properties.Name -contains $group) {
-                    $dependencies += @($packageJson.$group.PSObject.Properties | ForEach-Object { $_.Name })
-                }
-            }
-        } catch { }
-    }
-    return @($dependencies | Select-Object -Unique)
+    $info = Get-BunPackageInfo -WorkingDir $WorkingDir
+    if ($null -eq $info) { return }
+    $info.Dependencies
 }
 
 function global:br {
@@ -319,199 +460,158 @@ function global:Register-BunCompletions {
             $CursorPosition
         )
 
-        # Get the current command line. Use extent text so bare tokens like '--' are kept.
-        $Command = $CommandAst.CommandElements | ForEach-Object { $_.Extent.Text } | Where-Object { $_ }
-        $CommandLine = $Command -join ' '
+        # Tokens come from the AST so a double space or a cursor in the middle of a word
+        # still lines up. Joining the words and comparing lengths treated `br pa` as a
+        # bun subcommand (`patch`) whenever the cursor sat on that second token.
+        $words = [System.Collections.Generic.List[string]]::new()
+        $onToken = $false
+        if ($CommandAst -and $CommandAst.CommandElements) {
+            foreach ($element in $CommandAst.CommandElements) {
+                $extent = $element.Extent
+                $start = $extent.StartOffset
+                if ($start -ge $CursorPosition) { break }
 
-        # Truncate to cursor position
-        if ($CommandLine.Length -gt $CursorPosition) {
-            $CommandLine = $CommandLine.Substring(0, $CursorPosition)
-        }
+                $text = $extent.Text
+                if ([string]::IsNullOrEmpty($text)) { continue }
 
-        __bun_debug "WordToComplete: $WordToComplete CommandLine: $CommandLine"
-
-        # Parse the command words
-        $Words = $CommandLine.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)
-        $WordCount = $Words.Count
-
-        __bun_debug "Words count: $WordCount Words: $($Words -join ',')"
-
-        # Determine context ('br' is an alias for 'bun run')
-        $Head = $Words[0]
-        $IsBrShortcut = ($Head -eq 'br')
-        $SubCommand = ''
-        $IsOption = $WordToComplete.StartsWith('-')
-        # Escape user input so '[', '*', '?' etc. are matched literally by -like.
-        $MatchPattern = [System.Management.Automation.WildcardPattern]::Escape([string]$WordToComplete) + '*'
-
-        # True when the token under the cursor IS the subcommand name (e.g. `bun ch<Tab>`).
-        # A trailing space makes the command line shorter than the cursor position, which
-        # means we are already completing an argument of that subcommand (`bun check <Tab>`).
-        $IsSubCommandToken = ($WordCount -eq 2 -and -not $IsOption -and $CommandLine.Length -ge $CursorPosition)
-
-        if ($WordCount -eq 0) {
-            # Nothing typed yet
-            return
-        }
-        elseif ($WordCount -eq 1) {
-            if (-not $IsOption) {
-                if ($IsBrShortcut) {
-                    # Just "br" - behave like "bun run": complete package.json scripts
-                    $completions = Get-PackageScripts -WorkingDir $PWD.Path | Where-Object { $_ -like $MatchPattern }
-                    foreach ($c in $completions) {
-                        [System.Management.Automation.CompletionResult]::new(
-                            ($c | __bun_escapeStringWithSpecialChars) + ' ',
-                            $c,
-                            'ParameterValue',
-                            "package.json script"
-                        )
+                $end = $extent.EndOffset
+                if ($end -ge $CursorPosition) {
+                    $onToken = $true
+                    if ($end -gt $CursorPosition) {
+                        $len = $CursorPosition - $start
+                        if ($len -le 0) { break }
+                        if ($len -lt $text.Length) { $text = $text.Substring(0, $len) }
                     }
+                    if ($text) { $words.Add($text) }
+                    break
+                }
+
+                $words.Add($text)
+            }
+        }
+
+        $word = [string]$WordToComplete
+        __bun_debug "WordToComplete: $word Words: $($words -join ',') onToken: $onToken"
+
+        if ($words.Count -eq 0) { return }
+
+        $isBr = ($words[0] -eq 'br')
+        $isOption = $word.StartsWith('-')
+
+        if ($words.Count -eq 1) {
+            if (-not $isOption) {
+                if ($isBr) {
+                    $info = Get-BunPackageInfo -WorkingDir ([string]$PWD.Path)
+                    $scripts = if ($info) { $info.Scripts } else { $null }
+                    __bun_emitResults -Items (__bun_collect -Items $scripts -Prefix $word) -Tooltip 'package.json script' -ForceSpace $true
                 }
                 else {
-                    # Just "bun" - show subcommands
-                    $completions = Get-BunSubCommands | Where-Object { $_ -like $MatchPattern }
-                    foreach ($c in $completions) {
-                        [System.Management.Automation.CompletionResult]::new(
-                            ($c | __bun_escapeStringWithSpecialChars) + ' ',
-                            $c,
-                            'ParameterValue',
-                            "Bun subcommand"
-                        )
-                    }
+                    __bun_emitResults -Items (__bun_collect -Items $script:BunCompletionData.SubCommands -Prefix $word) -Tooltip 'Bun subcommand' -ForceSpace $true
                 }
             }
             return
         }
+
+        # `br` is `bun run`. The token after it is a script name (`br pa` -> `pack`),
+        # never a builtin such as `patch`.
+        $rawSubCommand = if ($isBr) { 'run' } else { $words[1] }
+        $subCommand = Resolve-BunSubCommand -Name $rawSubCommand
+        $isSubCommandToken = -not $isBr -and $words.Count -eq 2 -and $onToken -and -not $isOption
+
+        $cwd = [string]$PWD.Path
+        for ($i = 0; $i -lt $words.Count - 1; $i++) {
+            if ($words[$i] -eq '--cwd') {
+                $cwd = $words[$i + 1]
+                break
+            }
+        }
+
+        __bun_debug "SubCommand: $subCommand IsOption: $isOption br: $isBr subToken: $isSubCommandToken"
+
+        $tooltip = 'Bun option'
+        if ($script:BunCompletionData.OptionToolTips.ContainsKey($subCommand)) {
+            $tooltip = $script:BunCompletionData.OptionToolTips[$subCommand]
+        }
+
+        $items = $null
+        if ($isSubCommandToken) {
+            $items = __bun_collect -Items $script:BunCompletionData.SubCommands -Prefix $word -Except $word
+            $tooltip = 'Bun subcommand'
+        }
         else {
-            $rawSubCommand = if ($IsBrShortcut) { 'run' } else { $Words[1] }
-            $SubCommand = Resolve-BunSubCommand -Name $rawSubCommand
-        }
-
-        # Get working directory for script/dependency completion
-        $cwd = $PWD.Path
-        $cwdIndex = $Words.IndexOf('--cwd')
-        if ($cwdIndex -ge 0 -and $cwdIndex + 1 -lt $Words.Count) {
-            $cwd = $Words[$cwdIndex + 1]
-        }
-
-        __bun_debug "SubCommand: $SubCommand IsOption: $IsOption"
-
-        # Handle based on subcommand
-        $completions = @()
-        $Tooltip = "Bun option"
-        if ($script:BunCompletionData.OptionToolTips.ContainsKey($SubCommand)) {
-            $Tooltip = $script:BunCompletionData.OptionToolTips[$SubCommand]
-        }
-
-        if ($IsSubCommandToken) {
-            # Never re-suggest the subcommand that is already typed (e.g. `bun run`).
-            $completions = @(Get-BunSubCommands | Where-Object {
-                $_ -like $MatchPattern -and $_ -ne $WordToComplete
-            })
-            $Tooltip = "Bun subcommand"
-        }
-        else {
-            switch ($SubCommand) {
+            switch ($subCommand) {
                 'run' {
-                    if ($IsOption) {
-                        $completions = Get-BunOptionsFor -Name 'run' -WordToComplete $WordToComplete
-                    } else {
-                        $completions = Get-PackageScripts -WorkingDir $cwd | Where-Object { $_ -like $MatchPattern }
-                        $Tooltip = "package.json script"
+                    if ($isOption) {
+                        $items = Get-BunOptionsFor -Name 'run' -WordToComplete $word
+                    }
+                    else {
+                        $info = Get-BunPackageInfo -WorkingDir $cwd
+                        $scripts = if ($info) { $info.Scripts } else { $null }
+                        $items = __bun_collect -Items $scripts -Prefix $word
+                        $tooltip = 'package.json script'
                     }
                 }
                 'create' {
-                    if ($IsOption) {
-                        $completions = Get-BunOptionsFor -Name 'create' -WordToComplete $WordToComplete
-                    } else {
-                        $completions = $script:BunCompletionData.Templates | Where-Object { $_ -like $MatchPattern }
-                        $Tooltip = "project template"
+                    if ($isOption) {
+                        $items = Get-BunOptionsFor -Name 'create' -WordToComplete $word
+                    }
+                    else {
+                        $items = __bun_collect -Items $script:BunCompletionData.Templates -Prefix $word
+                        $tooltip = 'project template'
                     }
                 }
                 'pm' {
-                    # Words: <bun|br> <pm> <nested command...>
-                    $pmWords = @($Words | Select-Object -Skip 2)
                     $pmNested = $script:BunCompletionData.PmNested
-                    $nestedKey = if ($pmWords.Count -ge 1 -and $pmNested.ContainsKey($pmWords[0])) { $pmWords[0] } else { $null }
+                    $nestedKey = $null
+                    if ($words.Count -ge 3 -and $pmNested.ContainsKey($words[2])) {
+                        $nestedKey = $words[2]
+                    }
 
-                    if ($IsOption) {
-                        $nestedFlags = if ($nestedKey) {
-                            @($pmNested[$nestedKey] | Where-Object { $_.StartsWith('-') })
-                        } else { @() }
-                        if ($nestedFlags.Count -gt 0) {
-                            $completions = @($nestedFlags) | Where-Object { $_ -like $MatchPattern }
-                            $Tooltip = "bun pm $nestedKey option"
+                    if ($isOption) {
+                        $flagList = $null
+                        if ($nestedKey) {
+                            $flagList = [System.Collections.Generic.List[string]]::new()
+                            foreach ($entry in $pmNested[$nestedKey]) {
+                                if ($entry.StartsWith('-', [StringComparison]::Ordinal)) { $flagList.Add($entry) }
+                            }
+                        }
+                        if ($null -ne $flagList -and $flagList.Count -gt 0) {
+                            $items = __bun_collect -Items $flagList -Prefix $word
+                            $tooltip = "bun pm $nestedKey option"
                         }
                         else {
-                            $completions = Get-BunOptionsFor -Name 'pm' -WordToComplete $WordToComplete
+                            $items = Get-BunOptionsFor -Name 'pm' -WordToComplete $word
                         }
                     }
                     elseif ($nestedKey) {
-                        $completions = @($pmNested[$nestedKey]) | Where-Object { $_ -like $MatchPattern }
-                        $Tooltip = "bun pm subcommand"
+                        $items = __bun_collect -Items $pmNested[$nestedKey] -Prefix $word
+                        $tooltip = 'bun pm subcommand'
                     }
                     else {
-                        $completions = $script:BunCompletionData.PmSubCommands | Where-Object { $_ -like $MatchPattern }
-                        $Tooltip = "bun pm subcommand"
+                        $items = __bun_collect -Items $script:BunCompletionData.PmSubCommands -Prefix $word
+                        $tooltip = 'bun pm subcommand'
                     }
                 }
                 { $_ -in @('remove', 'update') } {
-                    if ($IsOption) {
-                        $completions = Get-BunOptionsFor -Name $SubCommand -WordToComplete $WordToComplete
-                    } else {
-                        $completions = Get-InstalledDependencies -WorkingDir $cwd | Where-Object { $_ -like $MatchPattern }
-                        $Tooltip = "installed dependency"
+                    if ($isOption) {
+                        $items = Get-BunOptionsFor -Name $subCommand -WordToComplete $word
+                    }
+                    else {
+                        $info = Get-BunPackageInfo -WorkingDir $cwd
+                        $deps = if ($info) { $info.Dependencies } else { $null }
+                        $items = __bun_collect -Items $deps -Prefix $word
+                        $tooltip = 'installed dependency'
                     }
                 }
                 default {
-                    # Once a subcommand is typed, only its flags/arguments make sense here.
-                    if ($IsOption) {
-                        $completions = Get-BunOptionsFor -Name $SubCommand -WordToComplete $WordToComplete
+                    if ($isOption) {
+                        $items = Get-BunOptionsFor -Name $subCommand -WordToComplete $word
                     }
-                }
-                }
-        }
-
-        __bun_debug "Completions count: $($completions.Count)"
-
-        # Get the current mode (PSReadLine is not loaded in every host)
-        $Mode = $null
-        if (Get-Command Get-PSReadLineKeyHandler -ErrorAction SilentlyContinue) {
-            try {
-                $Mode = (Get-PSReadLineKeyHandler | Where-Object { $_.Key -eq "Tab" }).Function
-            } catch { }
-        }
-        __bun_debug "Mode: $Mode"
-
-        $Space = " "
-        foreach ($comp in $completions) {
-            switch ($Mode) {
-                "Complete" {
-                    [System.Management.Automation.CompletionResult]::new(
-                        ($comp | __bun_escapeStringWithSpecialChars) + $Space,
-                        $comp,
-                        'ParameterValue',
-                        $Tooltip
-                    )
-                }
-                "MenuComplete" {
-                    [System.Management.Automation.CompletionResult]::new(
-                        ($comp | __bun_escapeStringWithSpecialChars) + $Space,
-                        $comp,
-                        'ParameterValue',
-                        $Tooltip
-                    )
-                }
-                default {
-                    [System.Management.Automation.CompletionResult]::new(
-                        ($comp | __bun_escapeStringWithSpecialChars),
-                        $comp,
-                        'ParameterValue',
-                        $Tooltip
-                    )
                 }
             }
         }
+
+        __bun_emitResults -Items $items -Tooltip $tooltip -ForceSpace $false
     }
 
     # -Native is required for native executables such as bun.exe; it also works for the br function.
